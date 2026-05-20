@@ -1,0 +1,12 @@
+# Copy this file to terraform.tfvars and fill in your values
+# terraform.tfvars is gitignored - NEVER commit secrets
+
+region             = "us-east-1"
+availability_zone  = "us-east-1a"
+instance_type      = "m6i.large"
+
+# Required secrets - fill these in
+agent_zero_api_key     = "your-agent-zero-api-key"
+hermes_api_key         = "your-hermes-api-key"
+tailscale_auth_key     = "your-tailscale-auth-key"
+grafana_admin_password = "your-secure-password"

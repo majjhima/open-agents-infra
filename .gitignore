@@ -1,0 +1,23 @@
+/dist/
+/git/
+/node_modules/
+
+# CDK asset staging directory
+/cdk.context.json
+/.cdk.staging
+/cdk.out/
+
+# Dev container pinning isn't needed
+/.devcontainer/devcontainer-lock.json
+
+# Terraform / Open Tofu
+*.tfvars
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+plan.out
+
+# Butane / Ignition
+*.ign
+ignition.json

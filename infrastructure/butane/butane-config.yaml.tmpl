@@ -1,0 +1,169 @@
+variant: fcos
+version: 1.5.0
+
+passwd:
+  users:
+    - name: core
+      groups: [sudo, wheel, systemd-journal]
+      shell: /usr/bin/zsh
+
+storage:
+  directories:
+    - path: /data
+      mode: 0755
+    - path: /opt/services
+      mode: 0755
+
+  files:
+    - path: /etc/cockpit/cockpit.conf
+      contents:
+        inline: |
+          [WebService]
+          Origins = https://cockpit.${tailscale_magic_dns} https://${hostname}:9090
+      mode: 0644
+
+    - path: /usr/local/bin/bootstrap.sh
+      mode: 0755
+      contents:
+        inline: |
+          #!/bin/bash
+          set -euo pipefail
+
+          echo "=== Bootstrap starting ==="
+
+          # Phase 1: Setup AWS CLI via distrobox
+          echo "=== Phase 1: AWS CLI Distrobox ==="
+          distrobox create --name awscli --image amazon/aws-cli:latest
+
+          # Phase 2: Fetch SSM secrets
+          echo "=== Phase 2: Fetch Secrets ==="
+          mkdir -p /run/secrets
+          chmod 700 /run/secrets
+
+          /usr/local/bin/distrobox enter awscli -- \
+              aws ssm get-parameter \
+                  --name "/agents/agent-zero/api_key" \
+                  --with-decryption \
+                  --query Parameter.Value \
+                  --output text > /run/secrets/agent-zero-api-key
+          chmod 600 /run/secrets/agent-zero-api-key
+
+          /usr/local/bin/distrobox enter awscli -- \
+              aws ssm get-parameter \
+                  --name "/agents/hermes/api_key" \
+                  --with-decryption \
+                  --query Parameter.Value \
+                  --output text > /run/secrets/hermes-api-key
+          chmod 600 /run/secrets/hermes-api-key
+
+          /usr/local/bin/distrobox enter awscli -- \
+              aws ssm get-parameter \
+                  --name "/monitoring/grafana/admin_password" \
+                  --with-decryption \
+                  --query Parameter.Value \
+                  --output text > /run/secrets/grafana-admin-password
+          chmod 600 /run/secrets/grafana-admin-password
+
+          # Phase 3: Restore data from S3
+          echo "=== Phase 3: Restore Data ==="
+          /usr/local/bin/distrobox enter awscli -- \
+              aws s3 sync s3://${backup_bucket}/data/ /data/ || true
+
+          # Phase 4: Clone dotfiles
+          echo "=== Phase 4: Dotfiles ==="
+          sudo -u core bash << 'INNEREOF'
+              mkdir -p ~/git
+              cd ~/git
+              git clone https://github.com/majjhima/ucore-dotfiles.git
+              cd ucore-dotfiles
+              ./install.sh
+          INNEREOF
+
+          # Phase 5: Start podman-compose services
+          echo "=== Phase 5: Start Services ==="
+          cd /opt/services
+          podman-compose up -d
+
+          # Phase 6: Register tailscale serve endpoints
+          echo "=== Phase 6: Tailscale Serve ==="
+          tailscale serve --service=svc:cockpit-$(hostname -f) --https=443 127.0.0.1:9090
+          tailscale serve --service=svc:a0-$(hostname -f) --https=443 127.0.0.1:50080
+          tailscale serve --service=svc:hermes-$(hostname -f) --https=443 127.0.0.1:50081
+          tailscale serve --service=svc:grafana-$(hostname -f) --https=443 127.0.0.1:3000
+
+          echo "=== Bootstrap complete ==="
+
+    - path: /usr/local/bin/backup-data.sh
+      mode: 0755
+      contents:
+        inline: |
+          #!/bin/bash
+          find /data -mmin -5 -print0 | \
+            xargs -0 -r /usr/local/bin/distrobox enter awscli -- \
+            aws s3 sync /data s3://${backup_bucket}/data/
+
+systemd:
+  units:
+    - name: rpm-ostree-install.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Layer additional packages and pin deployment
+        ConditionPathExists=!/var/lib/rpm-ostree-install.done
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+
+        ExecStart=/usr/bin/rpm-ostree install --apply-live -y zsh waypipe wl-clipboard
+        ExecStart=/usr/bin/ostree admin pin 0
+        ExecStart=/usr/bin/rpm-ostree status
+        ExecStart=/bin/touch /var/lib/rpm-ostree-install.done
+
+        [Install]
+        WantedBy=multi-user.target
+
+    - name: cockpit.socket
+      enabled: true
+
+    - name: podman.socket
+      enabled: true
+
+    - name: data-backup.timer
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Periodic data backup to S3
+
+        [Timer]
+        OnCalendar=*:0/5
+        Persistent=true
+
+        [Install]
+        WantedBy=timers.target
+
+    - name: data-backup.service
+      contents: |
+        [Unit]
+        Description=Backup data to S3
+
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/bin/backup-data.sh
+        ExecStopPost=/usr/local/bin/backup-data.sh
+
+    - name: bootstrap.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Bootstrap host setup
+        After=network-online.target rpm-ostree-install.service
+        Wants=network-online.target
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=/usr/local/bin/bootstrap.sh
+
+        [Install]
+        WantedBy=multi-user.target

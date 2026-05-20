@@ -1,0 +1,63 @@
+version: '3.8'
+
+services:
+  agent-zero:
+    image: ghcr.io/agent0ai/agent-zero:latest
+    container_name: agent-zero
+    ports:
+      - "127.0.0.1:50080:50080"
+    volumes:
+      - /data/agents/agent-zero:/app/data:Z
+    env_file:
+      - /run/secrets/agent-zero.env
+    secrets:
+      - agent_zero_api_key
+    restart: unless-stopped
+
+  hermes:
+    image: ghcr.io/nousresearch/hermes-agent:latest
+    container_name: hermes
+    ports:
+      - "127.0.0.1:50081:50081"
+    volumes:
+      - /data/agents/hermes:/app/data:Z
+    env_file:
+      - /run/secrets/hermes.env
+    secrets:
+      - hermes_api_key
+    restart: unless-stopped
+
+  prometheus:
+    image: docker.io/prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - /data/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:Z
+      - /data/prometheus/data:/prometheus:Z
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+    restart: unless-stopped
+
+  grafana:
+    image: docker.io/grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - /data/grafana:/var/lib/grafana:Z
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana-admin-password
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+
+secrets:
+  agent_zero_api_key:
+    file: /run/secrets/agent-zero-api-key
+  hermes_api_key:
+    file: /run/secrets/hermes-api-key
+  grafana_admin_password:
+    file: /run/secrets/grafana-admin-password
