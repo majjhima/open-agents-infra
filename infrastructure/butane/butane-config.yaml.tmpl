@@ -19,8 +19,46 @@ storage:
       contents:
         inline: |
           [WebService]
-          Origins = https://cockpit.${tailscale_magic_dns} https://${hostname}:9090
+          Origins = https://cockpit-${hostname}.${tailscale_magic_dns} https://${hostname}:9090
       mode: 0644
+
+    - path: /etc/bootstrap/config
+      mode: 0644
+      contents:
+        inline: |
+          # Bootstrap configuration
+          BACKUP_BUCKET="${backup_bucket}"
+
+          # SSM parameter paths
+          AGENT_ZERO_API_KEY_PATH="/agents/agent-zero/api_key"
+          HERMES_API_KEY_PATH="/agents/hermes/api_key"
+          GRAFANA_PASSWORD_PATH="/monitoring/grafana/admin_password"
+
+          # Agent Zero SSM paths
+          A0_API_KEY_VENICE_PATH="/agents/agent-zero/api_key_venice"
+          A0_API_KEY_OPENROUTER_PATH="/agents/agent-zero/api_key_openrouter"
+          A0_AUTH_LOGIN_PATH="/agents/agent-zero/auth_login"
+          A0_AUTH_PASSWORD_PATH="/agents/agent-zero/auth_password"
+
+          # Agent Zero static settings
+          A0_ALLOWED_ORIGINS="https://agent-zero.foo-bar.ts.net"
+          A0_CHAT_MODEL_PROVIDER="a0_venice"
+          A0_CHAT_MODEL_NAME="gemini-3-pro-preview"
+          A0_UTIL_MODEL_PROVIDER="a0_venice"
+          A0_UTIL_MODEL_NAME="gemini-3-pro-preview"
+          A0_BROWSER_MODEL_PROVIDER="a0_venice"
+          A0_BROWSER_MODEL_NAME="gemini-3-pro-preview"
+
+          # Dotfiles
+          DOTFILES_REPO="https://github.com/majjhima/ucore-dotfiles.git"
+
+          # Tailscale services to expose: name:port
+          TAILSCALE_SERVICES=(
+              "cockpit:9090"
+              "a0:50080"
+              "hermes:50081"
+              "grafana:3000"
+          )
 
     - path: /usr/local/bin/bootstrap.sh
       mode: 0755
@@ -28,6 +66,9 @@ storage:
         inline: |
           #!/bin/bash
           set -euo pipefail
+
+          # Load configuration
+          source /etc/bootstrap/config
 
           echo "=== Bootstrap starting ==="
 
@@ -40,41 +81,57 @@ storage:
           mkdir -p /run/secrets
           chmod 700 /run/secrets
 
-          /usr/local/bin/distrobox enter awscli -- \
-              aws ssm get-parameter \
-                  --name "/agents/agent-zero/api_key" \
-                  --with-decryption \
-                  --query Parameter.Value \
-                  --output text > /run/secrets/agent-zero-api-key
-          chmod 600 /run/secrets/agent-zero-api-key
+          fetch_secret() {
+              local param_name="$1"
+              local output_file="$2"
+              /usr/local/bin/distrobox enter awscli -- \
+                  aws ssm get-parameter \
+                      --name "$param_name" \
+                      --with-decryption \
+                      --query Parameter.Value \
+                      --output text > "$output_file"
+              chmod 600 "$output_file"
+          }
 
-          /usr/local/bin/distrobox enter awscli -- \
-              aws ssm get-parameter \
-                  --name "/agents/hermes/api_key" \
-                  --with-decryption \
-                  --query Parameter.Value \
-                  --output text > /run/secrets/hermes-api-key
-          chmod 600 /run/secrets/hermes-api-key
+          fetch_secret "$AGENT_ZERO_API_KEY_PATH" /run/secrets/agent-zero-api-key
+          fetch_secret "$HERMES_API_KEY_PATH" /run/secrets/hermes-api-key
+          fetch_secret "$GRAFANA_PASSWORD_PATH" /run/secrets/grafana-admin-password
 
-          /usr/local/bin/distrobox enter awscli -- \
-              aws ssm get-parameter \
-                  --name "/monitoring/grafana/admin_password" \
-                  --with-decryption \
-                  --query Parameter.Value \
-                  --output text > /run/secrets/grafana-admin-password
-          chmod 600 /run/secrets/grafana-admin-password
+          # Phase 2b: Fetch Agent Zero secrets
+          echo "=== Phase 2b: Fetch Agent Zero Secrets ==="
+          fetch_secret "$A0_API_KEY_VENICE_PATH" /run/secrets/a0-api-key-venice
+          fetch_secret "$A0_API_KEY_OPENROUTER_PATH" /run/secrets/a0-api-key-openrouter
+          fetch_secret "$A0_AUTH_LOGIN_PATH" /run/secrets/a0-auth-login
+          fetch_secret "$A0_AUTH_PASSWORD_PATH" /run/secrets/a0-auth-password
+
+          # Phase 2c: Build Agent Zero env file
+          echo "=== Phase 2c: Build Agent Zero env file ==="
+          cat > /run/secrets/agent-zero.env <<EOF
+          ALLOWED_ORIGINS=${A0_ALLOWED_ORIGINS}
+          API_KEY_A0_VENICE=$(cat /run/secrets/a0-api-key-venice)
+          API_KEY_OPENROUTER=$(cat /run/secrets/a0-api-key-openrouter)
+          A0_SET_chat_model_provider=${A0_CHAT_MODEL_PROVIDER}
+          A0_SET_chat_model_name=${A0_CHAT_MODEL_NAME}
+          A0_SET_util_model_provider=${A0_UTIL_MODEL_PROVIDER}
+          A0_SET_util_model_name=${A0_UTIL_MODEL_NAME}
+          A0_SET_browser_model_provider=${A0_BROWSER_MODEL_PROVIDER}
+          A0_SET_browser_model_name=${A0_BROWSER_MODEL_NAME}
+          AUTH_LOGIN=$(cat /run/secrets/a0-auth-login)
+          AUTH_PASSWORD=$(cat /run/secrets/a0-auth-password)
+          EOF
+          chmod 600 /run/secrets/agent-zero.env
 
           # Phase 3: Restore data from S3
           echo "=== Phase 3: Restore Data ==="
           /usr/local/bin/distrobox enter awscli -- \
-              aws s3 sync s3://${backup_bucket}/data/ /data/ || true
+              aws s3 sync s3://${BACKUP_BUCKET}/data/ /data/ || true
 
           # Phase 4: Clone dotfiles
           echo "=== Phase 4: Dotfiles ==="
-          sudo -u core bash << 'INNEREOF'
+          sudo -u core bash << INNEREOF
               mkdir -p ~/git
               cd ~/git
-              git clone https://github.com/majjhima/ucore-dotfiles.git
+              git clone "$DOTFILES_REPO"
               cd ucore-dotfiles
               ./install.sh
           INNEREOF
@@ -86,10 +143,10 @@ storage:
 
           # Phase 6: Register tailscale serve endpoints
           echo "=== Phase 6: Tailscale Serve ==="
-          tailscale serve --service=svc:cockpit-$(hostname -f) --https=443 127.0.0.1:9090
-          tailscale serve --service=svc:a0-$(hostname -f) --https=443 127.0.0.1:50080
-          tailscale serve --service=svc:hermes-$(hostname -f) --https=443 127.0.0.1:50081
-          tailscale serve --service=svc:grafana-$(hostname -f) --https=443 127.0.0.1:3000
+          for service in "${TAILSCALE_SERVICES[@]}"; do
+              IFS=: read -r name port <<< "$service"
+              tailscale serve --service="svc:${name}-$(hostname -f)" --https=443 "127.0.0.1:${port}"
+          done
 
           echo "=== Bootstrap complete ==="
 
@@ -98,9 +155,10 @@ storage:
       contents:
         inline: |
           #!/bin/bash
+          source /etc/bootstrap/config
           find /data -mmin -5 -print0 | \
             xargs -0 -r /usr/local/bin/distrobox enter awscli -- \
-            aws s3 sync /data s3://${backup_bucket}/data/
+            aws s3 sync /data s3://${BACKUP_BUCKET}/data/
 
 systemd:
   units:

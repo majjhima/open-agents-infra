@@ -21,3 +21,4 @@ plan.out
 # Butane / Ignition
 *.ign
 ignition.json
+**/.env
